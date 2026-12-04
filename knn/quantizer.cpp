@@ -268,6 +268,12 @@ FORCE_INLINE uint32_t PopCnt ( const Span_T<uint8_t> & dValues )
 }
 
 
+static FORCE_INLINE size_t CalcBitPlaneBytes ( size_t uDim )
+{
+	return ( uDim + 7 ) >> 3;
+}
+
+
 static int CalcPadding ( int iValue, int iPad )
 {
 	return ( ( iValue + iPad - 1 ) / iPad ) * iPad;
@@ -540,7 +546,7 @@ void BinaryQuantizer_c::Transpose ( const Span_T<uint8_t> & dQuantized, size_t u
 {
 	const int NUM_BYTES = 32;
 	const int NUM_64_BIT_VALUES = NUM_BYTES >> 3;
-	const size_t uDimDiv8 = uDim >> 3;
+	const size_t uPlaneBytes = CalcBitPlaneBytes(uDim);	// bit plane stride; must match the distance kernels
 	uint8_t dTmp[4] = {0}, dSpreadBits[NUM_BYTES] = {0};
 	auto pQuantized = dQuantized.data();
 	size_t uLimit32 = uDim & ~(NUM_BYTES-1);
@@ -558,7 +564,7 @@ void BinaryQuantizer_c::Transpose ( const Span_T<uint8_t> & dQuantized, size_t u
 		for ( int j = 0; j < 4; j++ )
 		{
 			PackHighBitsToByte ( { dSpreadBits, NUM_BYTES }, dTmp );
-			auto pTransposed = dTransposed.data() + ( 3 - j ) * uDimDiv8 + iDiv8;
+			auto pTransposed = dTransposed.data() + ( 3 - j ) * uPlaneBytes + iDiv8;
 			for ( int k = 0; k < 4; k++ )
 				pTransposed[k] = dTmp[k];
 
@@ -581,7 +587,7 @@ void BinaryQuantizer_c::Transpose ( const Span_T<uint8_t> & dQuantized, size_t u
         for ( int j = 0; j < 4; j++ )
         {
             uint8_t uBit = ( uSpreadByte >> ( 7 - j ) ) & 1;
-            dTransposed[ ( 3 - j ) * uDimDiv8 + iDiv8 ] |= uBit << ( 7 - (i & 7) );
+            dTransposed[ ( 3 - j ) * uPlaneBytes + iDiv8 ] |= uBit << ( 7 - (i & 7) );
         }
     }
 }
@@ -616,7 +622,9 @@ void BinaryQuantizer_c::Quantize4Bit ( const Span_T<float> & dVector, const std:
 	tFactors.m_fQuantizedSum = (float)Quantize ( dVecMinusCentroid, tFactors.m_fMin, tFactors.m_fRange, dQuantized );
 	PadToDim(dQuantized);
 
-	size_t uDataSize = dVector.size() >> 1;
+	// 4 bit planes of (dim+7)/8 bytes each, the layout the distance kernels expect
+	// (same as dim/2 bytes when dim is a multiple of 8)
+	size_t uDataSize = CalcBitPlaneBytes(m_uDim)*4;
 	size_t uHeaderSize = sizeof(float)*6;
 	dResult.resize ( uHeaderSize + uDataSize );
 
@@ -624,8 +632,11 @@ void BinaryQuantizer_c::Quantize4Bit ( const Span_T<float> & dVector, const std:
 	*pHeader++ = tFactors;
 
 	Span_T<uint8_t> dTransposed ( (uint8_t*)pHeader, uDataSize );
+	// the scalar transpose ORs the tail bits in, so the planes must start zeroed (dResult may be reused)
+	memset ( dTransposed.data(), 0, uDataSize );
 
-	if ( uDataSize & 15 )
+	// TransposeAVX handles whole 32-dim blocks only
+	if ( m_uDim & 31 )
 		Transpose ( dQuantized, m_uDim, dTransposed );
 	else
 	{

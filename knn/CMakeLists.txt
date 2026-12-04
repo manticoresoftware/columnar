@@ -43,6 +43,12 @@ if ( NOT EXTERNAL_LIB AND BUILD_TESTING )
 	target_include_directories ( knn_embedding_span_test PRIVATE ${columnar_SOURCE_DIR}/embeddings ${CMAKE_CURRENT_SOURCE_DIR} )
 	target_link_libraries ( knn_embedding_span_test PRIVATE hnswlib::hnswlib columnar_root util common ${CMAKE_DL_LIBS} )
 	add_test ( NAME knn_embedding_span COMMAND $<TARGET_FILE:knn_embedding_span_test> )
+
+	# Regression test for 1-bit quantization (1bit / 1bitsimple) with dimensions not aligned to 8/64. Needs space.h and quantizer.h (internal).
+	add_executable ( knn_quantization_1bit_test test_quantization_1bit.cpp ${KNN_SOURCES} )
+	target_include_directories ( knn_quantization_1bit_test PRIVATE ${columnar_SOURCE_DIR}/embeddings ${CMAKE_CURRENT_SOURCE_DIR} )
+	target_link_libraries ( knn_quantization_1bit_test PRIVATE hnswlib::hnswlib columnar_root util common ${CMAKE_DL_LIBS} )
+	add_test ( NAME knn_quantization_1bit COMMAND $<TARGET_FILE:knn_quantization_1bit_test> )
 endif()
 
 # Try to find manticoresearch text embeddings library
