@@ -415,11 +415,13 @@ static float L2Sqr1Bit8xFloatResiduals ( const void * __restrict pVect1, const v
 	size_t uQty8 = uLenBytes >> 3;
 	size_t uLenBytes8 = uQty8 << 3;
 
-	int iMismatchingBits = L2Sqr1Bit8x ( pVect1, pVect2, uQty8 );
+	size_t uQtyIn8x = uLenBytes8 << 3;	// dimensions covered by whole 64-bit words
+
+	int iMismatchingBits = L2Sqr1Bit8x ( pVect1, pVect2, uQtyIn8x );
 
 	auto pV1 = (uint8_t *)pVect1 + uLenBytes8;
 	auto pV2 = (uint8_t *)pVect2 + uLenBytes8;
-	iMismatchingBits += L2Sqr1Bit ( pV1, pV2, uQty - uQty8 );
+	iMismatchingBits += L2Sqr1Bit ( pV1, pV2, uQty - uQtyIn8x );
 	int iMatchingBits = int(pDistFuncParam->m_uDim) - iMismatchingBits;
 	return iMismatchingBits - iMatchingBits;
 }
@@ -592,11 +594,13 @@ static float IP1Bit8xFloatResiduals ( const void * __restrict pVect1, const void
 	size_t uQty8 = uLenBytes >> 3;
 	size_t uLenBytes8 = uQty8 << 3;
 
-	int iMismatchingBits = L2Sqr1Bit8x ( pVect1, pVect2, uQty8 );
+	size_t uQtyIn8x = uLenBytes8 << 3;	// dimensions covered by whole 64-bit words
+
+	int iMismatchingBits = L2Sqr1Bit8x ( pVect1, pVect2, uQtyIn8x );
 
 	auto pV1 = (uint8_t *)pVect1 + uLenBytes8;
 	auto pV2 = (uint8_t *)pVect2 + uLenBytes8;
-	iMismatchingBits += L2Sqr1Bit ( pV1, pV2, uQty - uQty8 );
+	iMismatchingBits += L2Sqr1Bit ( pV1, pV2, uQty - uQtyIn8x );
 	int iMatchingBits = int(pDistFuncParam->m_uDim) - iMismatchingBits;
 	return iMismatchingBits - iMatchingBits;
 }
