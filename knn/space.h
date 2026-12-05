@@ -178,6 +178,12 @@ struct DistFuncParamBinary_t
 	}
 };
 
+#if defined(KNN_TESTING)
+// exact integer results of the 8-bit scalar quantization kernels (same variant selection as the spaces); tests only
+int		L2Sqr8BitKernel ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty );
+int		IP8BitKernel ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty );
+#endif
+
 float	IPFloatDistance ( const void * pVect1, const void * pVect2, size_t uRowID1, size_t uRowID2, const void * pParam );
 void	IPFloatDistanceBatch2 ( const void * pVect1, const void * pVect2A, const void * pVect2B, size_t uRowID1, size_t uRowID2A, size_t uRowID2B, const void * pParam, float & fDistA, float & fDistB );
 float	IPBinaryFloatDistanceGeneric ( const void * pVect1, const void * pVect2, size_t uRowID1, size_t uRowID2, const void * pParam );

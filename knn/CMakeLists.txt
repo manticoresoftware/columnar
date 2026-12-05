@@ -26,23 +26,21 @@ target_include_directories(knn_lib PRIVATE ${columnar_SOURCE_DIR}/embeddings)
 target_link_libraries ( knn_lib PRIVATE hnswlib::hnswlib columnar_root util common )
 set_target_properties( knn_lib PROPERTIES PREFIX "" OUTPUT_NAME lib_manticore_knn${lib_arch_suffix} )
 
-# Regression test for the HNSW connectivity repair pass. Links the knn sources directly it can reach graphrepair.h (internal, not part of the exported C ABI).
+# Focused daemon-free tests. They link the knn sources directly (through one static library compiled once for all
+# of them) so they can reach internal headers such as graphrepair.h, which are not part of the exported C ABI.
+# KNN_TESTING exposes test-only entry points that the knn module does not contain.
 # The tests are executables, so unlike the knn module they need libdl explicitly on glibc before 2.34 (embeddings.cpp loads the embeddings library with dlopen).
 if ( NOT EXTERNAL_LIB AND BUILD_TESTING )
-	add_executable ( knn_graphrepair_test test_graphrepair.cpp ${KNN_SOURCES} )
-	target_include_directories ( knn_graphrepair_test PRIVATE ${columnar_SOURCE_DIR}/embeddings ${CMAKE_CURRENT_SOURCE_DIR} )
-	target_link_libraries ( knn_graphrepair_test PRIVATE hnswlib::hnswlib columnar_root util common ${CMAKE_DL_LIBS} )
-	add_test ( NAME knn_graphrepair COMMAND knn_graphrepair_test )
+	add_library ( knn_test_lib STATIC ${KNN_SOURCES} )
+	target_include_directories ( knn_test_lib PUBLIC ${columnar_SOURCE_DIR}/embeddings ${CMAKE_CURRENT_SOURCE_DIR} )
+	target_compile_definitions ( knn_test_lib PUBLIC KNN_TESTING )
+	target_link_libraries ( knn_test_lib PUBLIC hnswlib::hnswlib columnar_root util common ${CMAKE_DL_LIBS} )
 
-	add_executable ( knn_multivector_slot_test test_multivector_slot.cpp ${KNN_SOURCES} )
-	target_include_directories ( knn_multivector_slot_test PRIVATE ${columnar_SOURCE_DIR}/embeddings ${CMAKE_CURRENT_SOURCE_DIR} )
-	target_link_libraries ( knn_multivector_slot_test PRIVATE hnswlib::hnswlib columnar_root util common ${CMAKE_DL_LIBS} )
-	add_test ( NAME knn_multivector_slot COMMAND $<TARGET_FILE:knn_multivector_slot_test> )
-
-	add_executable ( knn_embedding_span_test test_embedding_span.cpp ${KNN_SOURCES} )
-	target_include_directories ( knn_embedding_span_test PRIVATE ${columnar_SOURCE_DIR}/embeddings ${CMAKE_CURRENT_SOURCE_DIR} )
-	target_link_libraries ( knn_embedding_span_test PRIVATE hnswlib::hnswlib columnar_root util common ${CMAKE_DL_LIBS} )
-	add_test ( NAME knn_embedding_span COMMAND $<TARGET_FILE:knn_embedding_span_test> )
+	foreach ( KNN_TEST graphrepair multivector_slot embedding_span space_8bit )
+		add_executable ( knn_${KNN_TEST}_test test_${KNN_TEST}.cpp )
+		target_link_libraries ( knn_${KNN_TEST}_test PRIVATE knn_test_lib )
+		add_test ( NAME knn_${KNN_TEST} COMMAND $<TARGET_FILE:knn_${KNN_TEST}_test> )
+	endforeach ()
 endif()
 
 # Try to find manticoresearch text embeddings library

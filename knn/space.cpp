@@ -23,6 +23,8 @@
 
 #include "util_private.h"
 
+#include <cstring>
+
 namespace knn
 {
 
@@ -246,108 +248,378 @@ void L2FloatDistanceBatch2 ( const void * pVect1, const void * pVect2A, const vo
 
 ///////////////////////////////////////////////////////////////////////////////
 
-static FORCE_INLINE int L2Sqr8Bit ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pQty )
-{
-	size_t uQty = *((size_t*)pQty);
-	auto pV1 = (uint8_t*)pVect1;
-	auto pV2 = (uint8_t*)pVect2;
+// 8-bit scalar quantization kernels.
+// Products and squared differences of two uint8 values fit into int16 lanes pairwise summed by madd (u8*u8 <= 65025,
+// two of them fit into int32), so bytes are split into even and odd halves with and/shift (no unpack shuffles) and
+// multiplied with madd. Results are exact and identical to the scalar loops for any dimension.
 
-	int iRes = 0;
-	for ( size_t i = 0; i < uQty; i++ )
+// below this length setting up SIMD registers and reducing them costs more than the unrolled scalar code
+static const size_t SHORT_8BIT_LEN = 8;
+
+template <bool L2>
+static FORCE_INLINE int Term8Bit ( const uint8_t * pV1, const uint8_t * pV2, size_t i )
+{
+	if constexpr ( L2 )
 	{
-		int iDiff = int(*pV1) - int(*pV2);
-		iRes += iDiff*iDiff;
-		pV1++;
-		pV2++;
+		int iDiff = int(pV1[i]) - int(pV2[i]);
+		return iDiff*iDiff;
+	}
+	else
+		return int(pV1[i])*int(pV2[i]);
+}
+
+// Short vectors and the tails of the SIMD kernels: fully unrolled, no loop. The length is the same for every call
+// of a space, so the jump is well predicted, and there is no loop whose alignment would make the timing vary.
+template <bool L2>
+static FORCE_INLINE int Short8Bit ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
+{
+	assert ( uQty<SHORT_8BIT_LEN );
+	int iRes = 0;
+	switch ( uQty )
+	{
+	case 7:		iRes += Term8Bit<L2> ( pV1, pV2, 6 );	[[fallthrough]];
+	case 6:		iRes += Term8Bit<L2> ( pV1, pV2, 5 );	[[fallthrough]];
+	case 5:		iRes += Term8Bit<L2> ( pV1, pV2, 4 );	[[fallthrough]];
+	case 4:		iRes += Term8Bit<L2> ( pV1, pV2, 3 );	[[fallthrough]];
+	case 3:		iRes += Term8Bit<L2> ( pV1, pV2, 2 );	[[fallthrough]];
+	case 2:		iRes += Term8Bit<L2> ( pV1, pV2, 1 );	[[fallthrough]];
+	case 1:		iRes += Term8Bit<L2> ( pV1, pV2, 0 );	[[fallthrough]];
+	default:	break;
 	}
 
 	return iRes;
 }
 
 
-static float L2Sqr8BitFloatDistance ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pParam )
+// 16-byte steps: the main loop of the SSE build and the short tails of the AVX2 and AVX-512 builds
+
+static FORCE_INLINE void L2Sqr8BitStep128 ( __m128i iV1, __m128i iV2, __m128i & iSumLo, __m128i & iSumHi )
 {
-	auto pDistFuncParam = (const DistFuncParamL2_t*)pParam;
-	int iDist = L2Sqr8Bit ( pVect1, pVect2, (size_t)-1, (size_t)-1, &(pDistFuncParam->m_uDim) );
-	return pDistFuncParam->m_fA*iDist;
+	// differences in int16 lanes: a shorter dependency chain than |a-b| in uint8, which matters on short vectors
+	const __m128i iMaskLo = _mm_set1_epi16 ( 0x00FF );
+	__m128i iDiffLo = _mm_sub_epi16 ( _mm_and_si128 ( iV1, iMaskLo ), _mm_and_si128 ( iV2, iMaskLo ) );
+	__m128i iDiffHi = _mm_sub_epi16 ( _mm_srli_epi16 ( iV1, 8 ), _mm_srli_epi16 ( iV2, 8 ) );
+	iSumLo = _mm_add_epi32 ( iSumLo, _mm_madd_epi16 ( iDiffLo, iDiffLo ) );
+	iSumHi = _mm_add_epi32 ( iSumHi, _mm_madd_epi16 ( iDiffHi, iDiffHi ) );
 }
 
 
-static FORCE_INLINE int L2Sqr8BitSIMD16 ( const void * __restrict pVect1, const void * __restrict pVect2, const void * __restrict pQty )
+static FORCE_INLINE void IP8BitStep128 ( __m128i iV1, __m128i iV2, __m128i & iSumLo, __m128i & iSumHi )
 {
-	size_t uQty = *((size_t *)pQty);
-	uQty >>= 4;
+	const __m128i iMaskLo = _mm_set1_epi16 ( 0x00FF );
+	iSumLo = _mm_add_epi32 ( iSumLo, _mm_madd_epi16 ( _mm_and_si128 ( iV1, iMaskLo ), _mm_and_si128 ( iV2, iMaskLo ) ) );
+	iSumHi = _mm_add_epi32 ( iSumHi, _mm_madd_epi16 ( _mm_srli_epi16 ( iV1, 8 ), _mm_srli_epi16 ( iV2, 8 ) ) );
+}
 
-	auto pV1 = (uint8_t*)pVect1;
-	auto pV2 = (uint8_t*)pVect2;
 
-	__m128i iSum = _mm_setzero_si128();
+static FORCE_INLINE int HSum128Epi32 ( __m128i iSum )
+{
+	iSum = _mm_add_epi32 ( iSum, _mm_shuffle_epi32 ( iSum, 0x4E ) );
+	iSum = _mm_add_epi32 ( iSum, _mm_shuffle_epi32 ( iSum, 0xB1 ) );
+	return _mm_cvtsi128_si32 ( iSum );
+}
 
-	for ( size_t i = 0; i < uQty; i++ )
+
+template <bool L2>
+static FORCE_INLINE void Step8Bit128 ( __m128i iV1, __m128i iV2, __m128i & iSumLo, __m128i & iSumHi )
+{
+	if constexpr ( L2 )
+		L2Sqr8BitStep128 ( iV1, iV2, iSumLo, iSumHi );
+	else
+		IP8BitStep128 ( iV1, iV2, iSumLo, iSumHi );
+}
+
+#if defined(USE_AVX2) || defined(USE_AVX512)
+
+static FORCE_INLINE void L2Sqr8BitStep256 ( __m256i iV1, __m256i iV2, __m256i & iSumLo, __m256i & iSumHi )
+{
+	const __m256i iMaskLo = _mm256_set1_epi16 ( 0x00FF );
+	__m256i iDiff = _mm256_sub_epi8 ( _mm256_max_epu8 ( iV1, iV2 ), _mm256_min_epu8 ( iV1, iV2 ) );	// |a-b| as uint8
+	__m256i iDiffLo = _mm256_and_si256 ( iDiff, iMaskLo );
+	__m256i iDiffHi = _mm256_srli_epi16 ( iDiff, 8 );
+	iSumLo = _mm256_add_epi32 ( iSumLo, _mm256_madd_epi16 ( iDiffLo, iDiffLo ) );
+	iSumHi = _mm256_add_epi32 ( iSumHi, _mm256_madd_epi16 ( iDiffHi, iDiffHi ) );
+}
+
+
+static FORCE_INLINE void IP8BitStep256 ( __m256i iV1, __m256i iV2, __m256i & iSumLo, __m256i & iSumHi )
+{
+	const __m256i iMaskLo = _mm256_set1_epi16 ( 0x00FF );
+	iSumLo = _mm256_add_epi32 ( iSumLo, _mm256_madd_epi16 ( _mm256_and_si256 ( iV1, iMaskLo ), _mm256_and_si256 ( iV2, iMaskLo ) ) );
+	iSumHi = _mm256_add_epi32 ( iSumHi, _mm256_madd_epi16 ( _mm256_srli_epi16 ( iV1, 8 ), _mm256_srli_epi16 ( iV2, 8 ) ) );
+}
+
+
+static FORCE_INLINE __m128i Fold256Epi32 ( __m256i iV )
+{
+	return _mm_add_epi32 ( _mm256_castsi256_si128 ( iV ), _mm256_extracti128_si256 ( iV, 1 ) );
+}
+
+
+template <bool L2>
+static FORCE_INLINE void Step8Bit256 ( __m256i iV1, __m256i iV2, __m256i & iSumLo, __m256i & iSumHi )
+{
+	if constexpr ( L2 )
+		L2Sqr8BitStep256 ( iV1, iV2, iSumLo, iSumHi );
+	else
+		IP8BitStep256 ( iV1, iV2, iSumLo, iSumHi );
+}
+
+#endif
+
+#if defined(USE_AVX512)
+
+// masks for the tail of a loop; the remainder is always shorter than one register
+static FORCE_INLINE __mmask64 TailMask64 ( size_t uLeft )
+{
+	assert ( uLeft<64 );
+	return ( 1ULL << uLeft ) - 1;
+}
+
+
+static FORCE_INLINE __mmask16 TailMask16 ( size_t uLeft )
+{
+	assert ( uLeft<16 );
+	return __mmask16 ( ( 1U << uLeft ) - 1 );
+}
+
+
+static FORCE_INLINE void L2Sqr8BitStep512 ( __m512i iV1, __m512i iV2, __m512i & iSumLo, __m512i & iSumHi )
+{
+	const __m512i iMaskLo = _mm512_set1_epi16 ( 0x00FF );
+	__m512i iDiff = _mm512_sub_epi8 ( _mm512_max_epu8 ( iV1, iV2 ), _mm512_min_epu8 ( iV1, iV2 ) );	// |a-b| as uint8
+	__m512i iDiffLo = _mm512_and_si512 ( iDiff, iMaskLo );
+	__m512i iDiffHi = _mm512_srli_epi16 ( iDiff, 8 );
+	iSumLo = _mm512_add_epi32 ( iSumLo, _mm512_madd_epi16 ( iDiffLo, iDiffLo ) );
+	iSumHi = _mm512_add_epi32 ( iSumHi, _mm512_madd_epi16 ( iDiffHi, iDiffHi ) );
+}
+
+
+static FORCE_INLINE void IP8BitStep512 ( __m512i iV1, __m512i iV2, __m512i & iSumLo, __m512i & iSumHi )
+{
+	const __m512i iMaskLo = _mm512_set1_epi16 ( 0x00FF );
+	iSumLo = _mm512_add_epi32 ( iSumLo, _mm512_madd_epi16 ( _mm512_and_si512 ( iV1, iMaskLo ), _mm512_and_si512 ( iV2, iMaskLo ) ) );
+	iSumHi = _mm512_add_epi32 ( iSumHi, _mm512_madd_epi16 ( _mm512_srli_epi16 ( iV1, 8 ), _mm512_srli_epi16 ( iV2, 8 ) ) );
+}
+
+
+template <bool L2>
+static FORCE_INLINE void Step8Bit512 ( __m512i iV1, __m512i iV2, __m512i & iSumLo, __m512i & iSumHi )
+{
+	if constexpr ( L2 )
+		L2Sqr8BitStep512 ( iV1, iV2, iSumLo, iSumHi );
+	else
+		IP8BitStep512 ( iV1, iV2, iSumLo, iSumHi );
+}
+
+// Vectors shorter than 64 bytes use 256/128-bit registers and an AVX-512VL masked load for the last <16 bytes:
+// a 512-bit masked load and a 512-bit reduction cost more than the whole computation there.
+// Masked loads handle any length, so this build has a single SIMD variant (TAIL is always true, see Select8BitVariant).
+template <bool L2, bool TAIL>
+static FORCE_INLINE int Kernel8Bit ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
+{
+	static_assert ( TAIL, "AVX-512 8-bit kernels have a single variant" );
+
+	if ( uQty<64 )
 	{
-		__m128i iV1 = _mm_loadu_si128 ( (const __m128i*)pV1 );
-		__m128i iV2 = _mm_loadu_si128 ( (const __m128i*)pV2 );
+		__m128i iSumLo = _mm_setzero_si128();
+		__m128i iSumHi = _mm_setzero_si128();
+		size_t i = 0;
+		if ( uQty>=32 )
+		{
+			__m256i iSumLo256 = _mm256_setzero_si256();
+			__m256i iSumHi256 = _mm256_setzero_si256();
+			Step8Bit256<L2> ( _mm256_loadu_si256 ( (const __m256i*)pV1 ), _mm256_loadu_si256 ( (const __m256i*)pV2 ), iSumLo256, iSumHi256 );
+			iSumLo = Fold256Epi32 ( _mm256_add_epi32 ( iSumLo256, iSumHi256 ) );
+			i = 32;
+		}
 
-		__m128i iV1Lo = _mm_unpacklo_epi8 ( iV1, _mm_setzero_si128() );
-		__m128i iV1Hi = _mm_unpackhi_epi8 ( iV1, _mm_setzero_si128() );
-		__m128i iV2Lo = _mm_unpacklo_epi8 ( iV2, _mm_setzero_si128() );
-		__m128i iV2Hi = _mm_unpackhi_epi8 ( iV2, _mm_setzero_si128() );
+		if ( i + 16 <= uQty )
+		{
+			Step8Bit128<L2> ( _mm_loadu_si128 ( (const __m128i*)( pV1 + i ) ), _mm_loadu_si128 ( (const __m128i*)( pV2 + i ) ), iSumLo, iSumHi );
+			i += 16;
+		}
 
-		__m128i iDiffLo = _mm_sub_epi16 ( iV1Lo, iV2Lo );
-		__m128i iDiffHi = _mm_sub_epi16 ( iV1Hi, iV2Hi );
+		if ( i<uQty )
+		{
+			__mmask16 tMask = TailMask16 ( uQty - i );
+			Step8Bit128<L2> ( _mm_maskz_loadu_epi8 ( tMask, pV1 + i ), _mm_maskz_loadu_epi8 ( tMask, pV2 + i ), iSumLo, iSumHi );
+		}
 
-		__m128i iSqrLo = _mm_madd_epi16 ( iDiffLo, iDiffLo );
-		__m128i iSqrHi = _mm_madd_epi16 ( iDiffHi, iDiffHi );
-
-		iSum = _mm_add_epi32 ( iSum, iSqrLo );
-		iSum = _mm_add_epi32 ( iSum, iSqrHi );
-
-		pV1 += 16;
-		pV2 += 16;
+		return HSum128Epi32 ( _mm_add_epi32 ( iSumLo, iSumHi ) );
 	}
 
-	alignas(16) int dBuffer[4];
-	_mm_store_si128 ( (__m128i*)dBuffer, iSum );
-	return dBuffer[0] + dBuffer[1] + dBuffer[2] + dBuffer[3];
+	__m512i iSumLo = _mm512_setzero_si512();
+	__m512i iSumHi = _mm512_setzero_si512();
+	size_t i = 0;
+	for ( ; i + 64 <= uQty; i += 64 )
+		Step8Bit512<L2> ( _mm512_loadu_si512 ( pV1 + i ), _mm512_loadu_si512 ( pV2 + i ), iSumLo, iSumHi );
+
+	if ( i<uQty )
+	{
+		__mmask64 tMask = TailMask64 ( uQty - i );
+		Step8Bit512<L2> ( _mm512_maskz_loadu_epi8 ( tMask, pV1 + i ), _mm512_maskz_loadu_epi8 ( tMask, pV2 + i ), iSumLo, iSumHi );
+	}
+
+	return _mm512_reduce_add_epi32 ( _mm512_add_epi32 ( iSumLo, iSumHi ) );
 }
 
+#elif defined(USE_AVX2)
 
-static float L2Sqr8BitSIMD16FloatDistance ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pParam )
+// 32-byte loop, then a 16-byte and an 8-byte step (zero upper bytes contribute nothing), at most 7 bytes are scalar.
+// TAIL=false is used when the length is a multiple of 16 and drops the tail code.
+template <bool L2, bool TAIL>
+static FORCE_INLINE int Kernel8Bit ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
 {
-	auto pDistFuncParam = (const DistFuncParamL2_t*)pParam;
-	int iDist = L2Sqr8BitSIMD16 ( pVect1, pVect2, &(pDistFuncParam->m_uDim) );
-	return pDistFuncParam->m_fA*iDist;
+	__m128i iSumLo = _mm_setzero_si128();
+	__m128i iSumHi = _mm_setzero_si128();
+	size_t i = 0;
+	if ( uQty>=32 )
+	{
+		__m256i iSumLo256 = _mm256_setzero_si256();
+		__m256i iSumHi256 = _mm256_setzero_si256();
+		for ( ; i + 32 <= uQty; i += 32 )
+			Step8Bit256<L2> ( _mm256_loadu_si256 ( (const __m256i*)( pV1 + i ) ), _mm256_loadu_si256 ( (const __m256i*)( pV2 + i ) ), iSumLo256, iSumHi256 );
+
+		iSumLo = Fold256Epi32 ( _mm256_add_epi32 ( iSumLo256, iSumHi256 ) );
+	}
+
+	if ( i + 16 <= uQty )
+	{
+		Step8Bit128<L2> ( _mm_loadu_si128 ( (const __m128i*)( pV1 + i ) ), _mm_loadu_si128 ( (const __m128i*)( pV2 + i ) ), iSumLo, iSumHi );
+		i += 16;
+	}
+
+	if constexpr ( !TAIL )
+		return HSum128Epi32 ( _mm_add_epi32 ( iSumLo, iSumHi ) );
+
+	if ( i + 8 <= uQty )
+	{
+		Step8Bit128<L2> ( _mm_loadl_epi64 ( (const __m128i*)( pV1 + i ) ), _mm_loadl_epi64 ( (const __m128i*)( pV2 + i ) ), iSumLo, iSumHi );
+		i += 8;
+	}
+
+	return HSum128Epi32 ( _mm_add_epi32 ( iSumLo, iSumHi ) ) + Short8Bit<L2> ( pV1 + i, pV2 + i, uQty - i );
 }
 
+#else	// SSE2 (also used through SIMDe on ARM)
 
-static float L2Sqr8BitSIMD16FloatResiduals ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pParam )
+// 16-byte loop and an 8-byte step, at most 7 bytes are scalar; TAIL=false: the length is a multiple of 16
+template <bool L2, bool TAIL>
+static FORCE_INLINE int Kernel8Bit ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
 {
-	auto pDistFuncParam = (const DistFuncParamL2_t*)pParam;
-	size_t uQty = pDistFuncParam->m_uDim;
-	size_t uQty16 = uQty >> 4 << 4;
+	__m128i iSumLo = _mm_setzero_si128();
+	__m128i iSumHi = _mm_setzero_si128();
+	size_t i = 0;
+	for ( ; i + 16 <= uQty; i += 16 )
+		Step8Bit128<L2> ( _mm_loadu_si128 ( (const __m128i*)( pV1 + i ) ), _mm_loadu_si128 ( (const __m128i*)( pV2 + i ) ), iSumLo, iSumHi );
 
-	int iDist1 = L2Sqr8BitSIMD16 ( pVect1, pVect2, &uQty16 );
+	if constexpr ( !TAIL )
+		return HSum128Epi32 ( _mm_add_epi32 ( iSumLo, iSumHi ) );
 
-	auto pV1 = (uint8_t *)pVect1 + uQty16;
-	auto pV2 = (uint8_t *)pVect2 + uQty16;
-	size_t uQtyLeft = uQty - uQty16;
-	int iDist2 = L2Sqr8Bit ( pV1, pV2, (size_t)-1, (size_t)-1, &uQtyLeft );
+	if ( i + 8 <= uQty )
+	{
+		Step8Bit128<L2> ( _mm_loadl_epi64 ( (const __m128i*)( pV1 + i ) ), _mm_loadl_epi64 ( (const __m128i*)( pV2 + i ) ), iSumLo, iSumHi );
+		i += 8;
+	}
 
-	return pDistFuncParam->m_fA*(iDist1 + iDist2);
+	return HSum128Epi32 ( _mm_add_epi32 ( iSumLo, iSumHi ) ) + Short8Bit<L2> ( pV1 + i, pV2 + i, uQty - i );
 }
+
+#endif
+
+
+enum class Variant8Bit_e
+{
+	SCALAR,		// short vectors
+	SIMD,		// any length
+	SIMD_X16	// length is a multiple of 16: no tail code
+};
+
+
+template <bool L2, Variant8Bit_e VARIANT>
+static FORCE_INLINE int Run8Bit ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
+{
+	if constexpr ( VARIANT==Variant8Bit_e::SCALAR )
+		return Short8Bit<L2> ( pV1, pV2, uQty );
+	else
+		return Kernel8Bit<L2, VARIANT==Variant8Bit_e::SIMD> ( pV1, pV2, uQty );
+}
+
+// The only place where the variant is chosen, used by the 8-bit spaces and by the test entry points.
+// AVX-512 kernels handle any length with masked loads and have one SIMD variant; the other builds drop the tail code
+// when the length is a multiple of 16. Unused variants are not instantiated.
+template <template <Variant8Bit_e> typename FUNC>
+static auto Select8BitVariant ( size_t uDim )
+{
+	if ( uDim<SHORT_8BIT_LEN )
+		return &FUNC<Variant8Bit_e::SCALAR>::Run;
+
+#if defined(USE_AVX512)
+	return &FUNC<Variant8Bit_e::SIMD>::Run;
+#else
+	return uDim % 16 ? &FUNC<Variant8Bit_e::SIMD>::Run : &FUNC<Variant8Bit_e::SIMD_X16>::Run;
+#endif
+}
+
+
+// the 8-bit IP codes are preceded by a float correction; vectors in the index are not 4-byte aligned in general
+static FORCE_INLINE float LoadUnalignedFloat ( const void * pData )
+{
+	float fRes;
+	memcpy ( &fRes, pData, sizeof(fRes) );
+	return fRes;
+}
+
+
+template <Variant8Bit_e VARIANT>
+struct L2Sqr8BitDistance_T
+{
+	static float Run ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pParam )
+	{
+		auto pDistFuncParam = (const DistFuncParamL2_t*)pParam;
+		int iDist = Run8Bit<true,VARIANT> ( (const uint8_t*)pVect1, (const uint8_t*)pVect2, pDistFuncParam->m_uDim );
+		return pDistFuncParam->m_fA*iDist;
+	}
+};
+
+
+template <Variant8Bit_e VARIANT>
+struct IP8BitDistance_T
+{
+	static float Run ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pParam )
+	{
+		auto pDistFuncParam = (const DistFuncParamIP_t*)pParam;
+		float fVect1B = LoadUnalignedFloat ( pVect1 );
+		float fVect2B = LoadUnalignedFloat ( pVect2 );
+		int iDotProduct = Run8Bit<false,VARIANT> ( (const uint8_t*)pVect1 + sizeof(float), (const uint8_t*)pVect2 + sizeof(float), pDistFuncParam->m_uDim );
+		return pDistFuncParam->CalcIP ( iDotProduct ) + fVect1B + fVect2B;
+	}
+};
+
+#if defined(KNN_TESTING)
+// exact integer results of the kernels the 8-bit spaces use, for the knn_space_8bit test (not built into the library)
+template <Variant8Bit_e VARIANT> struct L2Sqr8BitKernel_T	{ static int Run ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty ) { return Run8Bit<true,VARIANT> ( pV1, pV2, uQty ); } };
+template <Variant8Bit_e VARIANT> struct IP8BitKernel_T		{ static int Run ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty ) { return Run8Bit<false,VARIANT> ( pV1, pV2, uQty ); } };
+
+int L2Sqr8BitKernel ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
+{
+	return Select8BitVariant<L2Sqr8BitKernel_T> ( uQty ) ( pV1, pV2, uQty );
+}
+
+
+int IP8BitKernel ( const uint8_t * pV1, const uint8_t * pV2, size_t uQty )
+{
+	return Select8BitVariant<IP8BitKernel_T> ( uQty ) ( pV1, pV2, uQty );
+}
+#endif
 
 
 L2Space8BitFloat_c::L2Space8BitFloat_c ( size_t uDim )
 	: Space_c ( uDim )
 {
 	m_tDistFuncParam.m_uDim = uDim;
-
-	if ( uDim % 16 == 0)
-		m_fnDist = L2Sqr8BitSIMD16FloatDistance;
-	else if ( uDim > 16)
-		m_fnDist = L2Sqr8BitSIMD16FloatResiduals;
-	else
-		m_fnDist = L2Sqr8BitFloatDistance;
+	m_fnDist = Select8BitVariant<L2Sqr8BitDistance_T> ( uDim );
 }
 
 
@@ -443,117 +715,11 @@ L2Space1BitFloat_c::L2Space1BitFloat_c ( size_t uDim )
 
 ///////////////////////////////////////////////////////////////////////////////
 
-static FORCE_INLINE int IP8Bit ( const uint8_t * __restrict pVect1, const uint8_t * __restrict pVect2, size_t uQty )
-{
-	int iRes = 0;
-	for ( size_t i = 0; i < uQty; i++ )
-		iRes += (int)pVect1[i]*pVect2[i];
-
-	return iRes;
-}
-
-
-static float IP8BitFloatDistance ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pParam )
-{
-	auto pDistFuncParam = (const DistFuncParamIP_t*)pParam;
-	float fVect1B = *(float*)pVect1;
-	float fVect2B = *(float*)pVect2;
-	int iDotProduct = IP8Bit ( (uint8_t*)pVect1 + sizeof(float), (uint8_t*)pVect2 + sizeof(float), pDistFuncParam->m_uDim );
-	return pDistFuncParam->CalcIP ( iDotProduct ) + fVect1B + fVect2B;
-}
-
-
-static FORCE_INLINE int IP8BitSIMD16 ( const void * __restrict pVect1, const void * __restrict pVect2, size_t uQty )
-{
-	uQty >>= 4;
-	auto pV1 = (uint8_t*)pVect1;
-	auto pV2 = (uint8_t*)pVect2;
-
-	__m128i iSum = _mm_setzero_si128();
-
-	for ( size_t i = 0; i < uQty; i++ )
-	{
-		__m128i iV1 = _mm_loadu_si128 ( (const __m128i*)pV1 );
-		__m128i iV2 = _mm_loadu_si128 ( (const __m128i*)pV2 );
-
-		__m128i iV1Lo = _mm_unpacklo_epi8 ( iV1, _mm_setzero_si128() );
-		__m128i iV1Hi = _mm_unpackhi_epi8 ( iV1, _mm_setzero_si128() );
-		__m128i iV2Lo = _mm_unpacklo_epi8 ( iV2, _mm_setzero_si128() );
-		__m128i iV2Hi = _mm_unpackhi_epi8 ( iV2, _mm_setzero_si128() );
-
-		__m128i iV1Lo32Lo = _mm_cvtepu16_epi32(iV1Lo);
-		__m128i iV1Lo32Hi = _mm_cvtepu16_epi32 ( _mm_srli_si128 ( iV1Lo, 8 ) );
-		__m128i iV2Lo32Lo = _mm_cvtepu16_epi32(iV2Lo);
-		__m128i iV2Lo32Hi = _mm_cvtepu16_epi32 ( _mm_srli_si128 ( iV2Lo, 8 ) );
-
-		__m128i iProdLoLo = _mm_mullo_epi32 ( iV1Lo32Lo, iV2Lo32Lo );
-		__m128i iProdLoHi = _mm_mullo_epi32 ( iV1Lo32Hi, iV2Lo32Hi );
-
-		__m128i iV1Hi32Lo = _mm_cvtepu16_epi32(iV1Hi);
-		__m128i iV1Hi32Hi = _mm_cvtepu16_epi32 ( _mm_srli_si128 ( iV1Hi, 8 ) );
-		__m128i iV2Hi32Lo = _mm_cvtepu16_epi32(iV2Hi);
-		__m128i iV2Hi32Hi = _mm_cvtepu16_epi32 ( _mm_srli_si128 ( iV2Hi, 8 ) );
-
-		__m128i iProdHiLo = _mm_mullo_epi32 ( iV1Hi32Lo, iV2Hi32Lo );
-		__m128i iProdHiHi = _mm_mullo_epi32 ( iV1Hi32Hi, iV2Hi32Hi );
-
-		__m128i iSumLo = _mm_add_epi32 ( iProdLoLo, iProdLoHi );
-		__m128i iSumHi = _mm_add_epi32 ( iProdHiLo, iProdHiHi );
-
-		iSum = _mm_add_epi32 ( iSum, iSumLo );
-		iSum = _mm_add_epi32 ( iSum, iSumHi );
-
-		pV1 += 16;
-		pV2 += 16;
-	}
-
-	alignas(16) int dBuffer[4];
-	_mm_store_si128 ( (__m128i*)dBuffer, iSum );
-	return dBuffer[0] + dBuffer[1] + dBuffer[2] + dBuffer[3];
-}
-
-
-static float IP8BitSIMD16FloatDistance ( const void * __restrict pVect1, const void * __restrict pVect2, size_t, size_t, const void * __restrict pParam )
-{
-	auto pDistFuncParam = (const DistFuncParamIP_t*)pParam;
-	float fVect1B = *(float*)pVect1;
-	float fVect2B = *(float*)pVect2;
-	int iDotProduct = IP8BitSIMD16 ( (uint8_t*)pVect1 + sizeof(float), (uint8_t*)pVect2 + sizeof(float), pDistFuncParam->m_uDim );
-	return pDistFuncParam->CalcIP(iDotProduct) + fVect1B + fVect2B;
-}
-
-
-static float IP8BitSIMD16FloatResiduals ( const void * pVect1, const void * pVect2, size_t, size_t, const void * pParam )
-{
-	auto pDistFuncParam = (const DistFuncParamIP_t*)pParam;
-
-	size_t uQty = pDistFuncParam->m_uDim;
-	size_t uQty16 = uQty >> 4 << 4;
-
-	auto pV1 = (uint8_t *)pVect1;
-	auto pV2 = (uint8_t *)pVect2;
-	float fVect1B = *(float*)pV1;
-	float fVect2B = *(float*)pV2;
-	pV1 += sizeof(float);
-	pV2 += sizeof(float);
-	int iDotProduct = IP8BitSIMD16 ( pV1, pV2, uQty16 );
-	iDotProduct += IP8Bit ( pV1 + uQty16, pV2 + uQty16, uQty - uQty16 );
-	return pDistFuncParam->CalcIP(iDotProduct) + fVect1B + fVect2B;
-}
-
-///////////////////////////////////////////////////////////////////////////////
-
 IPSpace8BitFloat_c::IPSpace8BitFloat_c ( size_t uDim )
 	: Space_c ( uDim )
 {
 	m_tDistFuncParam.m_uDim = uDim;
-
-	if ( uDim % 16 == 0)
-		m_fnDist = IP8BitSIMD16FloatDistance;
-	else if ( uDim > 16)
-		m_fnDist = IP8BitSIMD16FloatResiduals;
-	else
-		m_fnDist = IP8BitFloatDistance;
+	m_fnDist = Select8BitVariant<IP8BitDistance_T> ( uDim );
 }
 
 
