@@ -221,7 +221,7 @@ jobs:
           rm -rf "${dest}"
           mkdir -p "${dest}"
           curl --fail --show-error --location --retry 5 --retry-all-errors --retry-delay 2 "${url}" -o "${RUNNER_TEMP}/protoc.zip"
-          unzip -q "${RUNNER_TEMP}/protoc.zip" -d "${dest}"
+          (cd "${dest}" && cmake -E tar xf "${RUNNER_TEMP}/protoc.zip")
           echo "${dest}/bin" >> "${GITHUB_PATH}"
 
       - name: Cache cargo registry
